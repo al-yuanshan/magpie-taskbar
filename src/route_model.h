@@ -348,11 +348,22 @@ inline UsageSummary ParseUsage(const std::string& body)
     return usage;
 }
 
-inline std::string FormatCost(double cost)
+inline double UsageCnyRate(const Json& settings, const Json& exchangeRate)
 {
+    auto currency = Text(settings, "currency");
+    if (currency == "provider") currency = Text(settings, "totalCurrency");
+    const double rate = Number(exchangeRate, "rate");
+    return currency == "cny" && std::isfinite(rate) && rate > 0 ? rate : 0.0;
+}
+
+inline std::string FormatCost(double cost, double cnyRate = 0.0)
+{
+    const double converted = cost * cnyRate;
+    const bool inYuan = cnyRate > 0 && std::isfinite(converted);
+    const double amount = inYuan ? converted : cost;
     char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), cost >= 1000 ? "$%.0f" : "$%.2f", cost);
-    return buffer;
+    std::snprintf(buffer, sizeof(buffer), amount >= 1000 ? "%.0f" : "%.2f", amount);
+    return std::string(inYuan ? u8"¥" : "$") + buffer;
 }
 
 inline std::string FormatCount(long long count)

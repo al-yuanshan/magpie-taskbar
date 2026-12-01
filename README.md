@@ -34,7 +34,7 @@
 | Magpie 网关状态 | `STS` | 连接正常且没有活动请求异常时为 `OK`；活动请求降级为 `FALLBACK`、异常为 `ERR <状态码>`；连接失败为 `OFFLINE`。历史错误不影响当前状态 |
 | Magpie 上次首字延迟 | `LAT` | 最近完成请求的首字延迟，计时缺失显示 `-` |
 | Magpie 平均输出令牌速度 | `TPS` | 当前模型最近 5 条有效请求的令牌加权平均输出速度，单位 `T/S`；`~` 表示有效样本不足 3 条 |
-| Magpie 今日费用 | `COST` | 今日费用，所有 agent 合计 |
+| Magpie 今日费用 | `COST` | 今日费用，所有 agent 合计，跟随 Magpie 的用量币种设置 |
 | Magpie 今日令牌数 | `TOK` | 今日输入加输出令牌数 |
 
 空闲时 `MDL`、`PRV`、`GRP`、`AGT` 显示最近完成的请求。`LAT` 来自最近完成请求。`TPS` 只统计与 `MDL` 相同模型的请求，取最近 20 条网关记录中最多 5 条有效样本，按总输出令牌 ÷ 总时长计算；计时从首个令牌（含思考）到请求结束。输出计时不足 1 秒或少于 64 令牌、流式时长不足输出时长 25%（集中返回）、超过 1000 T/S、隐藏思考且缺少思考令牌计数的请求不参与计算。悬停显示样本数、单条范围及各类排除原因。`TPS` 不是实时速度，也不等同于模型服务端生成速度；没有有效样本显示 `-`。
@@ -59,6 +59,8 @@
 4. 设置窗口保存后立即刷新数据，并通知 TrafficMonitor 设置已更改；若任务栏宽度未更新，重启 TrafficMonitor。也可点击“打开配置文件”直接编辑 ini，手动编辑后需重启。示例见 `magpie-taskbar.ini.example`，各项长度见 [CHARACTER-SETTINGS.md](docs/CHARACTER-SETTINGS.md)。
 
 `Agent` 留空表示所有 agent；设置为 `codex`、`claude` 等可筛选。`RefreshMs` 范围 1000–60000，`Port` 默认 3425。
+
+今日费用使用 Magpie 的用量币种。选择「按供应商」时使用合计币种。插件在刷新用量时读取 `~/.config/magpie/settings.json` 和 `~/.cache/magpie/fxrate.json`（支持 `XDG_CONFIG_HOME` 和 `XDG_CACHE_HOME`）。读取不到币种设置或有效汇率时，显示接口原有的美元金额。
 
 ## 主窗口显示
 
