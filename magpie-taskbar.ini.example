@@ -14,4 +14,5 @@ CostCharacters=8
 TokenCharacters=9
 AgentCharacters=10
 SpeedCharacters=9
+ThroughputCharacters=11
 CompactName=1

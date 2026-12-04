@@ -12,7 +12,7 @@ namespace magpie {
 enum ItemType {
     ITEM_MODEL, ITEM_PROVIDER, ITEM_GROUP, ITEM_ACTIVE,
     ITEM_QUOTA, ITEM_STATUS, ITEM_WAITING, ITEM_LATENCY, ITEM_COST, ITEM_TOKENS,
-    ITEM_AGENT, ITEM_SPEED,
+    ITEM_AGENT, ITEM_SPEED, ITEM_THROUGHPUT,
     ITEM_COUNT
 };
 
@@ -39,6 +39,7 @@ inline const ItemSpec specs[ITEM_COUNT] = {
     {L"Magpie 今日令牌数", L"MagpieRoute.Tokens.v1", L"TOK: ", L"TokenCharacters", 9, 30, L'0'},
     {L"Magpie 当前代理", L"MagpieRoute.Agent.v1", L"AGT: ", L"AgentCharacters", 10, 100, L'0'},
     {L"Magpie 平均输出令牌速度", L"MagpieRoute.Speed.v1", L"TPS: ", L"SpeedCharacters", 9, 20, L'0'},
+    {L"Magpie 全局输出速度", L"MagpieRoute.Throughput.v1", L"TOTAL: ", L"ThroughputCharacters", 11, 20, L'0'},
 };
 
 constexpr unsigned DEFAULT_PORT = 3425;

@@ -8,9 +8,11 @@
 #include "route_model.h"
 #include "http.h"
 #include "options_dialog.h"
+#include "throughput.h"
 
 namespace {
 HMODULE moduleHandle = nullptr;
+constexpr size_t PLUGIN_TOOLTIP_LIMIT = 768;
 
 using namespace magpie;
 
@@ -48,7 +50,8 @@ public:
     Plugin()
         : items_{Item(*this, ITEM_MODEL), Item(*this, ITEM_PROVIDER), Item(*this, ITEM_GROUP), Item(*this, ITEM_ACTIVE),
                  Item(*this, ITEM_QUOTA), Item(*this, ITEM_STATUS), Item(*this, ITEM_WAITING), Item(*this, ITEM_LATENCY),
-                 Item(*this, ITEM_COST), Item(*this, ITEM_TOKENS), Item(*this, ITEM_AGENT), Item(*this, ITEM_SPEED)}
+                 Item(*this, ITEM_COST), Item(*this, ITEM_TOKENS), Item(*this, ITEM_AGENT), Item(*this, ITEM_SPEED),
+                 Item(*this, ITEM_THROUGHPUT)}
     {
         for (int index = 0; index < ITEM_COUNT; ++index)
             characters_[index] = specs[index].defaultCharacters;
@@ -83,6 +86,12 @@ public:
     const wchar_t* GetTooltipInfo() override {
         thread_local std::wstring text;
         text = ReadDisplay().tooltip;
+        if (text.size() > PLUGIN_TOOLTIP_LIMIT) {
+            size_t retained = PLUGIN_TOOLTIP_LIMIT - 1;
+            if (text[retained - 1] >= 0xD800 && text[retained - 1] <= 0xDBFF) --retained;
+            text.resize(retained);
+            text += L'…';
+        }
         return text.c_str();
     }
     void OnExtenedInfo(ExtendedInfoIndex index, const wchar_t* data) override {
@@ -153,10 +162,12 @@ private:
     void Refresh() noexcept {
         unsigned interval = 2000;
         Display next;
+        std::wstring activeDetails;
         try {
             if (reload_.exchange(false)) {
                 historyAt_ = quotaAt_ = usageAt_ = 0;
                 history_.clear();
+                throughput_ = {};
             }
             const Config config = ReadConfig();
             interval = config.interval;
@@ -167,6 +178,17 @@ private:
             next.values[ITEM_ACTIVE] = std::to_wstring(live.size());
             next.tooltip = L"Magpie (127.0.0.1:" + std::to_wstring(config.port) + L")\n活动请求数：" + next.values[ITEM_ACTIVE];
             if (!config.agent.empty()) next.tooltip += L"\n代理筛选：" + magpie::Wide(config.agent);
+
+            try {
+                const auto trace = magpie::Get(config.port, "/v1/magpie/trace?after=" + std::to_string(throughput_.Sequence()));
+                const auto rate = throughput_.Sample(trace, GetTickCount64(), interval);
+                if (rate) next.values[ITEM_THROUGHPUT] = *rate > 0 ? magpie::Wide(magpie::FormatSpeed(*rate, false)) : L"0T/S";
+                next.tooltip += L"\n全局输出速度估算：" + next.values[ITEM_THROUGHPUT] +
+                    L"（所有代理，按最新采样计算，短暂无新增可计输出时保留上次读数）";
+            } catch (const std::exception&) {
+                throughput_ = {};
+                next.tooltip += L"\n全局输出速度估算不可用";
+            }
 
             try {
                 const auto concurrency = magpie::ParseConcurrency(magpie::Get(config.port, "/v1/magpie/concurrency"));
@@ -195,9 +217,9 @@ private:
                 next.values[ITEM_PROVIDER] = magpie::Wide(magpie::FormatProvider(newest->provider));
                 next.values[ITEM_GROUP] = magpie::Wide(magpie::ExtractGroupName(newest->requested));
                 next.values[ITEM_AGENT] = magpie::Wide(magpie::FormatProvider(newest->agent));
-                next.tooltip += L"\n正在处理的路由（最多显示 10 条）：";
+                activeDetails = L"\n正在处理的路由（最多显示 10 条）：";
                 for (size_t index = 0; index < live.size() && index < 10; ++index)
-                    next.tooltip += L"\n---" + Details(live[index]);
+                    activeDetails += L"\n---" + Details(live[index]);
             } else if (!history_.empty()) {
                 currentModel = magpie::ModelKey(history_.front());
                 next.values[ITEM_MODEL] = magpie::Wide(magpie::RouteText(history_.front(), config.compactName));
@@ -280,15 +302,18 @@ private:
             next.values[ITEM_TOKENS] = usageTokens_;
             if (!usageDetail_.empty()) next.tooltip += L"\n" + usageDetail_;
             if (!usageError_.empty()) next.tooltip += L"\n用量获取失败：" + usageError_;
+            next.tooltip += activeDetails;
         } catch (const std::exception& error) {
             next = Display();
             next.values.fill(L"-");
             next.values[ITEM_STATUS] = L"OFFLINE";
             next.tooltip = L"Magpie 连接失败：" + magpie::Wide(error.what()) + L"\n请检查 Magpie 是否运行、端口是否正确，以及版本是否支持路由事件接口。";
             historyAt_ = quotaAt_ = usageAt_ = 0;
+            throughput_ = {};
         } catch (...) {
             next.values.fill(L"-");
             next.values[ITEM_STATUS] = L"OFFLINE";
+            throughput_ = {};
         }
         try {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -302,6 +327,7 @@ private:
     std::wstring configPath_;
     Display display_;
     std::vector<magpie::Route> history_;
+    magpie::Throughput throughput_;
     std::wstring historyError_, quotaText_ = L"-", quotaDetail_, quotaError_, usageCost_ = L"-", usageTokens_ = L"-", usageDetail_, usageError_;
     ULONGLONG historyAt_ = 0, quotaAt_ = 0, usageAt_ = 0;
     std::atomic<bool> busy_{false};

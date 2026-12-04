@@ -124,12 +124,14 @@ int main(int argumentCount, char** arguments)
     Require(magpie::SummarizeSpeed(speedHistory, "").samples == 0 && magpie::SummarizeSpeed({}, "m").samples == 0, "No model or history has no speed");
     const auto defaults = magpie::ParseSettings({});
     Require(defaults.port == 3425 && defaults.refreshMs == 2000 && defaults.compactName && defaults.agent.empty(), "Default settings");
-    Require(defaults.characters[magpie::ITEM_SPEED] == 9 && magpie::ValidateSettings(defaults).empty(), "Default characters are valid");
+    Require(defaults.characters[magpie::ITEM_SPEED] == 9 && defaults.characters[magpie::ITEM_THROUGHPUT] == 11 &&
+        magpie::ValidateSettings(defaults).empty(), "Default characters are valid");
     const auto parsed = magpie::ParseSettings({{L"Port", L" 8080"}, {L"RefreshMs", L"10"}, {L"CompactName", L"0"}, {L"Agent", L"codex"},
-        {L"MaxCharacters", L"20"}, {L"SpeedCharacters", L"999"}, {L"ActiveCharacters", L"abc"}});
+        {L"MaxCharacters", L"20"}, {L"SpeedCharacters", L"999"}, {L"ActiveCharacters", L"abc"}, {L"ThroughputCharacters", L"15"}});
     Require(parsed.port == 8080 && parsed.refreshMs == 1000 && !parsed.compactName && parsed.agent == L"codex", "Parse and clamp connection settings");
     Require(parsed.characters[magpie::ITEM_MODEL] == 20, "Legacy MaxCharacters applies to model");
     Require(parsed.characters[magpie::ITEM_SPEED] == 20 && parsed.characters[magpie::ITEM_ACTIVE] == 3, "Clamp characters and ignore invalid numbers");
+    Require(parsed.characters[magpie::ITEM_THROUGHPUT] == 15, "TOTAL has its own width setting");
     Require(magpie::ParseSettings({{L"ModelCharacters", L"12"}, {L"MaxCharacters", L"20"}}).characters[magpie::ITEM_MODEL] == 12, "Explicit model characters override legacy key");
     Require(magpie::ParseSettings({{L"Port", L"70000"}}).port == 70000, "Invalid port is preserved for validation");
     auto invalid = defaults;
