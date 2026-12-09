@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <array>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -15,6 +17,29 @@ HMODULE moduleHandle = nullptr;
 constexpr size_t PLUGIN_TOOLTIP_LIMIT = 768;
 
 using namespace magpie;
+
+std::filesystem::path EnvironmentPath(const wchar_t* name)
+{
+    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+    if (size == 0) return {};
+    std::wstring value(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(name, value.data(), size);
+    if (length == 0 || length >= size) return {};
+    value.resize(length);
+    return value;
+}
+
+Json ReadMagpieJson(const wchar_t* rootVariable, const wchar_t* homeDirectory, const wchar_t* filename)
+{
+    auto root = EnvironmentPath(rootVariable);
+    if (!root.has_root_directory()) {
+        root = EnvironmentPath(L"USERPROFILE");
+        if (!root.has_root_directory()) return {};
+        root /= homeDirectory;
+    }
+    std::ifstream file(root / L"magpie" / filename, std::ios::binary);
+    return file ? Json::parse(file, nullptr, false) : Json{};
+}
 
 struct Config {
     unsigned short port = 3425;
@@ -285,7 +310,9 @@ private:
             if (now - usageAt_ >= 30000 || usageAt_ == 0) {
                 try {
                     const auto usage = magpie::ParseUsage(magpie::Get(config.port, "/v1/magpie/usage?period=today"));
-                    usageCost_ = magpie::Wide(magpie::FormatCost(usage.cost));
+                    const auto currencySettings = ReadMagpieJson(L"XDG_CONFIG_HOME", L".config", L"settings.json");
+                    const auto exchangeRate = ReadMagpieJson(L"XDG_CACHE_HOME", L".cache", L"fxrate.json");
+                    usageCost_ = magpie::Wide(magpie::FormatCost(usage.cost, magpie::UsageCnyRate(currencySettings, exchangeRate)));
                     usageTokens_ = magpie::Wide(magpie::FormatCount(usage.input + usage.output));
                     usageDetail_ = L"今日用量（所有代理）：" + std::to_wstring(usage.calls) + L" 次请求，" +
                         std::to_wstring(usage.errors) + L" 次错误\n费用：" + usageCost_ + L"\n输入令牌：" +

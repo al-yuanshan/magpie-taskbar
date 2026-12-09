@@ -65,6 +65,23 @@ int main(int argumentCount, char** arguments)
     const auto usage = magpie::ParseUsage(R"({"calls":383,"errors":9,"input":2991277,"output":222723,"cost":8.836482})");
     Require(usage.calls == 383 && usage.errors == 9, "Parse usage counts");
     Require(magpie::FormatCost(usage.cost) == "$8.84", "Format cost");
+    const magpie::Json exchangeRate = {{"rate", 7.2}};
+    const magpie::Json yuanSettings = {{"currency", "cny"}};
+    const auto yuanRate = magpie::UsageCnyRate(yuanSettings, exchangeRate);
+    Require(magpie::FormatCost(usage.cost, yuanRate) == u8"¥63.62", "Convert USD to CNY before formatting");
+    Require(magpie::FormatCost(0, yuanRate) == u8"¥0.00", "Display zero in the selected currency");
+    Require(magpie::UsageCnyRate({{"currency", "provider"}, {"totalCurrency", "cny"}}, exchangeRate) == yuanRate,
+        "Use total currency for provider mode");
+    Require(magpie::UsageCnyRate({{"currency", "provider"}, {"totalCurrency", "usd"}}, exchangeRate) == 0,
+        "Provider mode can keep totals in USD");
+    Require(magpie::UsageCnyRate({{"currency", "usd"}, {"totalCurrency", "cny"}}, exchangeRate) == 0,
+        "Explicit USD takes precedence over total currency");
+    Require(magpie::UsageCnyRate({}, exchangeRate) == 0, "Default to USD without settings");
+    for (const auto* body : {"not json", "{}", R"({"rate":0})", R"({"rate":-1})", R"({"rate":"7.2"})"}) {
+        const auto invalidRate = magpie::Json::parse(body, nullptr, false);
+        Require(magpie::FormatCost(usage.cost, magpie::UsageCnyRate(yuanSettings, invalidRate)) == "$8.84",
+            "Keep the USD amount if a usable exchange rate is unavailable");
+    }
     const auto emptyUsage = magpie::ParseUsage(R"({"period":"today","calls":0,"errors":0,"input":0,"output":0,"cost":0,"series":[]})");
     Require(magpie::FormatCost(emptyUsage.cost) == "$0.00" && magpie::FormatCount(emptyUsage.input + emptyUsage.output) == "0", "No requests today shows zero usage");
     Require(magpie::ParseRoutes(R"({"active":0,"routes":[]})", "", false).empty(), "Empty live snapshot");

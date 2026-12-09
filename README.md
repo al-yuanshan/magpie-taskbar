@@ -65,6 +65,8 @@
 
 `Agent` 留空表示所有 agent；设置为 `codex`、`claude` 等可筛选。`RefreshMs` 范围 1000–60000，`Port` 默认 3425。
 
+今日费用使用 Magpie 的用量币种。选择「按供应商」时使用合计币种。插件在刷新用量时读取 `~/.config/magpie/settings.json` 和 `~/.cache/magpie/fxrate.json`（支持 `XDG_CONFIG_HOME` 和 `XDG_CACHE_HOME`）。读取不到币种设置或有效汇率时，显示接口原有的美元金额。
+
 ## 主窗口显示
 
 TrafficMonitor 主窗口（悬浮窗）的“显示文本”设置只列出当前皮肤布局中声明过的项目，内置皮肤不含 Magpie 项，所以默认看不到。任务栏窗口不受皮肤限制。
