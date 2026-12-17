@@ -156,6 +156,70 @@ private:
         FreeLibraryWhenCallbackReturns(instance, moduleHandle);
         static_cast<Plugin*>(context)->Refresh();
     }
+    static void CALLBACK QuotaCallback(PTP_CALLBACK_INSTANCE instance, void* context) {
+        FreeLibraryWhenCallbackReturns(instance, moduleHandle);
+        static_cast<Plugin*>(context)->RefreshQuota();
+    }
+    struct QuotaSnapshot {
+        std::wstring text = L"-";
+        std::wstring detail;
+        std::wstring error;
+        bool hasSpent = false;
+        double spentAmount = 0.0;
+        std::string spentUnit;
+        std::wstring spentLabel;
+    };
+    static QuotaSnapshot ToQuotaSnapshot(const magpie::Quota& quota) {
+        QuotaSnapshot snapshot;
+        snapshot.text = magpie::Wide(quota.text);
+        snapshot.detail = magpie::Wide(quota.detail);
+        snapshot.hasSpent = quota.hasSpent;
+        snapshot.spentAmount = quota.spentAmount;
+        snapshot.spentUnit = quota.spentUnit;
+        snapshot.spentLabel = magpie::Wide(quota.spentLabel);
+        return snapshot;
+    }
+    void ResetQuota() {
+        ++quotaEpoch_;
+        std::lock_guard<std::mutex> lock(mutex_);
+        quota_ = QuotaSnapshot{};
+    }
+    void ScheduleQuotaRefresh(unsigned short port) {
+        if (quotaBusy_.exchange(true)) return;
+        quotaPort_ = port;
+        HMODULE reference = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&moduleHandle), &reference)) {
+            quotaBusy_ = false;
+            return;
+        }
+        if (!TrySubmitThreadpoolCallback(QuotaCallback, this, nullptr)) {
+            FreeLibrary(reference);
+            quotaBusy_ = false;
+        }
+    }
+    void RefreshQuota() noexcept {
+        const unsigned epoch = quotaEpoch_.load();
+        const unsigned short port = quotaPort_.load();
+        try {
+            const auto quota = magpie::ParseQuota(magpie::Get(port, "/v1/magpie/quotas", 12000));
+            QuotaSnapshot snapshot = ToQuotaSnapshot(quota);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (quotaEpoch_.load() == epoch) quota_ = std::move(snapshot);
+        } catch (const std::exception& error) {
+            try {
+                const std::wstring message = magpie::Wide(error.what());
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (quotaEpoch_.load() == epoch) quota_.error = message;
+            } catch (...) {}
+        } catch (...) {
+            try {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (quotaEpoch_.load() == epoch) quota_.error = L"未知错误";
+            } catch (...) {}
+        }
+        quotaBusy_ = false;
+    }
     Config ReadConfig() {
         std::wstring path;
         {
@@ -193,10 +257,7 @@ private:
                 historyAt_ = quotaAt_ = usageAt_ = 0;
                 history_.clear();
                 throughput_ = {};
-                quotaHasSpent_ = false;
-                quotaSpentAmount_ = 0.0;
-                quotaSpentUnit_.clear();
-                quotaSpentLabel_.clear();
+                ResetQuota();
             }
             const Config config = ReadConfig();
             interval = config.interval;
@@ -294,30 +355,27 @@ private:
             next.values[ITEM_STATUS] = magpie::Wide(magpie::StatusText(live));
             next.tooltip += L"\n当前状态：" + magpie::Wide(magpie::StatusDescription(magpie::StatusText(live)));
 
-            if (now - quotaAt_ >= 15000 || quotaAt_ == 0) {
+            if (quotaAt_ == 0) {
                 try {
-                    const auto quota = magpie::ParseQuota(magpie::Get(config.port, "/v1/magpie/quotas?kept=1"));
-                    quotaText_ = magpie::Wide(quota.text);
-                    quotaDetail_ = magpie::Wide(quota.detail);
-                    quotaHasSpent_ = quota.hasSpent;
-                    quotaSpentAmount_ = quota.spentAmount;
-                    quotaSpentUnit_ = quota.spentUnit;
-                    quotaSpentLabel_ = magpie::Wide(quota.spentLabel);
-                    quotaError_.clear();
-                } catch (const std::exception& error) {
-                    quotaText_ = L"-";
-                    quotaDetail_.clear();
-                    quotaHasSpent_ = false;
-                    quotaSpentAmount_ = 0.0;
-                    quotaSpentUnit_.clear();
-                    quotaSpentLabel_.clear();
-                    quotaError_ = magpie::Wide(error.what());
-                }
+                    const auto cached = magpie::ParseQuota(magpie::Get(config.port, "/v1/magpie/quotas?kept=1"));
+                    QuotaSnapshot snapshot = ToQuotaSnapshot(cached);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    quota_ = std::move(snapshot);
+                } catch (...) {}
+                ScheduleQuotaRefresh(config.port);
+                quotaAt_ = now;
+            } else if (now - quotaAt_ >= 60000) {
+                ScheduleQuotaRefresh(config.port);
                 quotaAt_ = now;
             }
-            next.values[ITEM_QUOTA] = quotaText_;
-            if (!quotaDetail_.empty()) next.tooltip += L"\n" + quotaDetail_;
-            if (!quotaError_.empty()) next.tooltip += L"\n额度获取失败：" + quotaError_;
+            QuotaSnapshot quota;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                quota = quota_;
+            }
+            next.values[ITEM_QUOTA] = quota.text;
+            if (!quota.detail.empty()) next.tooltip += L"\n" + quota.detail;
+            if (!quota.error.empty()) next.tooltip += L"\n额度获取失败：" + quota.error;
 
             if (now - usageAt_ >= 30000 || usageAt_ == 0) {
                 try {
@@ -338,10 +396,10 @@ private:
                 }
                 usageAt_ = now;
             }
-            if (quotaHasSpent_) {
-                const std::wstring upstreamCost = magpie::Wide(magpie::FormatQuotaCost(quotaSpentAmount_, quotaSpentUnit_, cnyRate_));
+            if (quota.hasSpent) {
+                const std::wstring upstreamCost = magpie::Wide(magpie::FormatQuotaCost(quota.spentAmount, quota.spentUnit, cnyRate_));
                 next.values[ITEM_COST] = upstreamCost;
-                next.tooltip += L"\n上游消费（" + quotaSpentLabel_ + L"）：" + upstreamCost;
+                next.tooltip += L"\n上游消费（" + quota.spentLabel + L"）：" + upstreamCost;
             } else {
                 next.values[ITEM_COST] = usageCost_;
             }
@@ -356,18 +414,12 @@ private:
             next.tooltip = L"Magpie 连接失败：" + magpie::Wide(error.what()) + L"\n请检查 Magpie 是否运行、端口是否正确，以及版本是否支持路由事件接口。";
             historyAt_ = quotaAt_ = usageAt_ = 0;
             throughput_ = {};
-            quotaHasSpent_ = false;
-            quotaSpentAmount_ = 0.0;
-            quotaSpentUnit_.clear();
-            quotaSpentLabel_.clear();
+            ResetQuota();
         } catch (...) {
             next.values.fill(L"-");
             next.values[ITEM_STATUS] = L"OFFLINE";
             throughput_ = {};
-            quotaHasSpent_ = false;
-            quotaSpentAmount_ = 0.0;
-            quotaSpentUnit_.clear();
-            quotaSpentLabel_.clear();
+            ResetQuota();
         }
         try {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -382,13 +434,14 @@ private:
     Display display_;
     std::vector<magpie::Route> history_;
     magpie::Throughput throughput_;
-    std::wstring historyError_, quotaText_ = L"-", quotaDetail_, quotaError_, quotaSpentLabel_, usageCost_ = L"-", usageTokens_ = L"-", usageDetail_, usageError_;
-    bool quotaHasSpent_ = false;
-    double quotaSpentAmount_ = 0.0;
+    std::wstring historyError_, usageCost_ = L"-", usageTokens_ = L"-", usageDetail_, usageError_;
+    QuotaSnapshot quota_;
     double cnyRate_ = 0.0;
-    std::string quotaSpentUnit_;
     ULONGLONG historyAt_ = 0, quotaAt_ = 0, usageAt_ = 0;
     std::atomic<bool> busy_{false};
+    std::atomic<bool> quotaBusy_{false};
+    std::atomic<unsigned short> quotaPort_{3425};
+    std::atomic<unsigned> quotaEpoch_{0};
     std::atomic<bool> reload_{false};
     std::atomic<ULONGLONG> nextPoll_{0};
     std::array<std::atomic<unsigned>, ITEM_COUNT> characters_;

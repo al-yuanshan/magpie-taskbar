@@ -45,11 +45,12 @@ std::string Utf8(const std::wstring& value)
     return result;
 }
 
-std::string Get(unsigned short port, const std::string& path)
+std::string Get(unsigned short port, const std::string& path, int receiveTimeoutMs)
 {
+    const int timeout = receiveTimeoutMs > 0 ? receiveTimeoutMs : 2000;
     InternetHandle session(WinHttpOpen(L"magpie-taskbar/0.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    Check(WinHttpSetTimeouts(session, 1000, 1000, 1000, 2000));
+    Check(WinHttpSetTimeouts(session, 1000, 1000, 1000, timeout));
     InternetHandle connection(WinHttpConnect(session, L"127.0.0.1", port, 0));
     const auto widePath = Wide(path);
     InternetHandle request(WinHttpOpenRequest(connection, L"GET", widePath.c_str(), nullptr,
@@ -67,11 +68,12 @@ std::string Get(unsigned short port, const std::string& path)
     std::array<char, 8192> buffer;
     std::string body;
     const ULONGLONG started = GetTickCount64();
+    const ULONGLONG readDeadline = static_cast<ULONGLONG>(timeout) + 3000;
     for (;;) {
         DWORD read = 0;
         Check(WinHttpReadData(request, buffer.data(), static_cast<DWORD>(buffer.size()), &read));
         if (!read) break;
-        if (body.size() + read > 2 * 1024 * 1024 || GetTickCount64() - started > 5000)
+        if (body.size() + read > 2 * 1024 * 1024 || GetTickCount64() - started > readDeadline)
             throw std::runtime_error("Magpie 响应超过大小限制");
         body.append(buffer.data(), read);
     }
