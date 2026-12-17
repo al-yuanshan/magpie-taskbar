@@ -181,6 +181,37 @@ inline std::string ExtractGroupName(const std::string& requested)
     return requested.empty() ? "-" : "DIRECT";
 }
 
+inline std::string TraceRequestedModel(const Json& route)
+{
+    const auto group = route.find("group");
+    if (group != route.end() && group->is_object()) {
+        const std::string ref = Text(*group, "ref");
+        if (!ref.empty()) return ref;
+        const std::string id = Text(*group, "id");
+        if (!id.empty()) return "group/" + id;
+    }
+    return Text(route, "model");
+}
+
+inline std::string ResolveLiveRequested(const Route& live, const std::string& traceRequested, const std::vector<Route>& history)
+{
+    if (!live.requested.empty()) return live.requested;
+    if (!traceRequested.empty()) return traceRequested;
+    if (!live.agent.empty()) {
+        for (const auto& entry : history) {
+            if (!entry.requested.empty() && entry.agent == live.agent &&
+                (live.provider.empty() || entry.provider == live.provider)) {
+                return entry.requested;
+            }
+        }
+        for (const auto& entry : history) {
+            if (!entry.requested.empty() && entry.agent == live.agent)
+                return entry.requested;
+        }
+    }
+    return "";
+}
+
 inline std::string FormatProvider(const std::string& provider)
 {
     if (provider.empty()) return "-";
@@ -474,7 +505,7 @@ inline std::string FormatCost(double cost, double cnyRate = 0.0)
     const double amount = inYuan ? converted : cost;
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), amount >= 1000 ? "%.0f" : "%.2f", amount);
-    return std::string(inYuan ? u8"¥" : "$") + buffer;
+    return std::string(inYuan ? "\xC2\xA5" : "$") + buffer;
 }
 
 inline std::string FormatQuotaCost(double amount, const std::string& unit, double cnyRate = 0.0)

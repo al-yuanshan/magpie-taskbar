@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include "TrafficMonitor/PluginInterface.h"
@@ -12,9 +13,16 @@
 #include "options_dialog.h"
 #include "throughput.h"
 
+#ifndef MAGPIE_TASKBAR_VERSION
+#define MAGPIE_TASKBAR_VERSION "0.0.0-dev"
+#endif
+#define MAGPIE_WIDE_IMPL(x) L##x
+#define MAGPIE_WIDE(x) MAGPIE_WIDE_IMPL(x)
+
 namespace {
 HMODULE moduleHandle = nullptr;
 constexpr size_t PLUGIN_TOOLTIP_LIMIT = 768;
+constexpr std::uintmax_t MAX_LOCAL_JSON_BYTES = 64 * 1024;
 
 using namespace magpie;
 
@@ -29,16 +37,27 @@ std::filesystem::path EnvironmentPath(const wchar_t* name)
     return value;
 }
 
-Json ReadMagpieJson(const wchar_t* rootVariable, const wchar_t* homeDirectory, const wchar_t* filename)
+std::optional<Json> ReadMagpieJson(const wchar_t* rootVariable, const wchar_t* homeDirectory, const wchar_t* filename)
 {
     auto root = EnvironmentPath(rootVariable);
     if (!root.has_root_directory()) {
         root = EnvironmentPath(L"USERPROFILE");
-        if (!root.has_root_directory()) return {};
+        if (!root.has_root_directory()) return Json::object();
         root /= homeDirectory;
     }
-    std::ifstream file(root / L"magpie" / filename, std::ios::binary);
-    return file ? Json::parse(file, nullptr, false) : Json{};
+    const auto filePath = root / L"magpie" / filename;
+    std::error_code ec;
+    if (!std::filesystem::exists(filePath, ec)) {
+        if (!ec) return Json::object();
+        return std::nullopt;
+    }
+    const auto size = std::filesystem::file_size(filePath, ec);
+    if (ec || size > MAX_LOCAL_JSON_BYTES) return std::nullopt;
+    std::ifstream file(filePath, std::ios::binary);
+    if (!file) return std::nullopt;
+    auto parsed = Json::parse(file, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) return std::nullopt;
+    return parsed;
 }
 
 struct Config {
@@ -103,7 +122,7 @@ public:
         switch (index) {
         case TMI_NAME: return L"magpie-taskbar";
         case TMI_DESCRIPTION: return L"Magpie 网关路由、额度、状态、延迟和用量监控";
-        case TMI_VERSION: return L"0.4.4";
+        case TMI_VERSION: return MAGPIE_WIDE(MAGPIE_TASKBAR_VERSION);
         case TMI_URL: return L"https://github.com/yetone/magpie";
         default: return L"";
         }
@@ -226,15 +245,28 @@ private:
             std::lock_guard<std::mutex> lock(mutex_);
             path = configPath_;
         }
+        if (path.empty()) return Config{};
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        const bool exists = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) != 0;
+        const FILETIME mtime = exists ? info.ftLastWriteTime : FILETIME{};
+        if (configLoaded_ && configLoadedPath_ == path &&
+            mtime.dwLowDateTime == configMtime_.dwLowDateTime &&
+            mtime.dwHighDateTime == configMtime_.dwHighDateTime) {
+            return cachedConfig_;
+        }
         Config config;
-        const Settings settings = path.empty() ? Settings() : LoadSettings(path);
+        const Settings settings = exists ? LoadSettings(path) : Settings();
         config.characters = settings.characters;
         if (settings.port < 1 || settings.port > 65535) throw std::runtime_error("端口必须在 1–65535 之间");
         config.port = static_cast<unsigned short>(settings.port);
         config.interval = settings.refreshMs;
         config.compactName = settings.compactName;
         config.agent = magpie::Utf8(settings.agent);
-        return config;
+        cachedConfig_ = config;
+        configLoadedPath_ = std::move(path);
+        configMtime_ = mtime;
+        configLoaded_ = true;
+        return cachedConfig_;
     }
     static std::wstring Details(const magpie::Route& route) {
         std::string text = "\n代理：" + route.agent + "\n实际模型：" + magpie::RouteText(route, false);
@@ -257,6 +289,7 @@ private:
                 historyAt_ = quotaAt_ = usageAt_ = 0;
                 history_.clear();
                 throughput_ = {};
+                configLoaded_ = false;
                 ResetQuota();
             }
             const Config config = ReadConfig();
@@ -305,7 +338,9 @@ private:
                 currentModel = magpie::ModelKey(*newest);
                 next.values[ITEM_MODEL] = magpie::Wide(magpie::RouteText(*newest, config.compactName));
                 next.values[ITEM_PROVIDER] = magpie::Wide(magpie::FormatProvider(newest->provider));
-                next.values[ITEM_GROUP] = magpie::Wide(magpie::ExtractGroupName(newest->requested));
+                const std::string requested = magpie::ResolveLiveRequested(
+                    *newest, throughput_.ActiveRequested(newest->agent, newest->provider), history_);
+                next.values[ITEM_GROUP] = magpie::Wide(magpie::ExtractGroupName(requested));
                 next.values[ITEM_AGENT] = magpie::Wide(magpie::FormatProvider(newest->agent));
                 activeDetails = L"\n正在处理的路由（最多显示 10 条）：";
                 for (size_t index = 0; index < live.size() && index < 10; ++index)
@@ -382,7 +417,8 @@ private:
                     const auto usage = magpie::ParseUsage(magpie::Get(config.port, "/v1/magpie/usage?period=today"));
                     const auto currencySettings = ReadMagpieJson(L"XDG_CONFIG_HOME", L".config", L"settings.json");
                     const auto exchangeRate = ReadMagpieJson(L"XDG_CACHE_HOME", L".cache", L"fxrate.json");
-                    cnyRate_ = magpie::UsageCnyRate(currencySettings, exchangeRate);
+                    if (currencySettings && exchangeRate)
+                        cnyRate_ = magpie::UsageCnyRate(*currencySettings, *exchangeRate);
                     usageCost_ = magpie::Wide(magpie::FormatCost(usage.cost, cnyRate_));
                     usageTokens_ = magpie::Wide(magpie::FormatCount(usage.input + usage.output));
                     usageDetail_ = L"今日用量（所有代理）：" + std::to_wstring(usage.calls) + L" 次请求，" +
@@ -431,6 +467,10 @@ private:
     std::array<Item, ITEM_COUNT> items_;
     mutable std::mutex mutex_;
     std::wstring configPath_;
+    Config cachedConfig_;
+    bool configLoaded_ = false;
+    std::wstring configLoadedPath_;
+    FILETIME configMtime_{};
     Display display_;
     std::vector<magpie::Route> history_;
     magpie::Throughput throughput_;

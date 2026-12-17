@@ -138,6 +138,24 @@ void ResetsOnLossAndRestart()
     Require(!Poll(meter, 3, 1, {}, {1}), "Without live counters a legacy active route cannot report speed");
 }
 
+void TracksActiveGroupMetadata()
+{
+    Throughput meter;
+    const std::string first = R"({"object":"trace","pid":21,"seq":1,"now":"2025-01-01T00:00:01Z","ids":[1,2],"routes":[{"id":1,"seq":1,"agent":"codex","provider":"desktop","model":"group/task","group":{"id":"task","ref":"group/task","name":"任务复杂度"},"done":false},{"id":2,"seq":2,"agent":"claude","provider":"proxy","model":"group/fast","done":false}]})";
+    meter.Sample(first, 1000, 2000);
+    Require(meter.ActiveRequested("codex", "desktop") == "group/task", "Extract group ref from active trace route");
+    Require(meter.ActiveRequested("claude", "proxy") == "group/fast", "Fallback to model field when group object is absent");
+
+    const std::string second = R"({"object":"trace","pid":21,"seq":2,"now":"2025-01-01T00:00:03Z","ids":[2],"routes":[{"id":1,"seq":3,"agent":"codex","provider":"desktop","done":true}]})";
+    meter.Sample(second, 3000, 2000);
+    Require(meter.ActiveRequested("codex", "desktop").empty(), "Remove completed route from active group cache");
+    Require(meter.ActiveRequested("claude", "proxy") == "group/fast", "Keep other active routes");
+
+    const std::string third = R"({"object":"trace","pid":21,"seq":3,"now":"2025-01-01T00:00:05Z","ids":[],"routes":[]})";
+    meter.Sample(third, 5000, 2000);
+    Require(meter.ActiveRequested("claude", "proxy").empty(), "Evict routes no longer present in trace ids");
+}
+
 int main()
 {
     CountsFirstOutputAndHoldsLatestSpeed();
@@ -145,5 +163,6 @@ int main()
     CountsNewShortRequests();
     RejectsCalibrationJumps();
     ResetsOnLossAndRestart();
+    TracksActiveGroupMetadata();
     std::cout << "All throughput tests passed\n";
 }

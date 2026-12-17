@@ -1,8 +1,15 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <array>
+#include <mutex>
 #include <stdexcept>
 #include "http.h"
+
+#ifndef MAGPIE_TASKBAR_VERSION
+#define MAGPIE_TASKBAR_VERSION "0.0.0-dev"
+#endif
+#define MAGPIE_WIDE_IMPL(x) L##x
+#define MAGPIE_WIDE(x) MAGPIE_WIDE_IMPL(x)
 
 namespace magpie {
 namespace {
@@ -22,6 +29,19 @@ private:
 void Check(BOOL result) {
     if (!result)
         throw std::runtime_error("WinHTTP 网络错误，错误码：" + std::to_string(GetLastError()));
+}
+
+HINTERNET GetSession() {
+    static std::mutex sessionMutex;
+    static HINTERNET sharedSession = nullptr;
+    std::lock_guard<std::mutex> lock(sessionMutex);
+    if (!sharedSession) {
+        sharedSession = WinHttpOpen(L"magpie-taskbar/" MAGPIE_WIDE(MAGPIE_TASKBAR_VERSION),
+            WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!sharedSession)
+            throw std::runtime_error("WinHTTP 网络错误，错误码：" + std::to_string(GetLastError()));
+    }
+    return sharedSession;
 }
 }
 
@@ -48,13 +68,12 @@ std::string Utf8(const std::wstring& value)
 std::string Get(unsigned short port, const std::string& path, int receiveTimeoutMs)
 {
     const int timeout = receiveTimeoutMs > 0 ? receiveTimeoutMs : 2000;
-    InternetHandle session(WinHttpOpen(L"magpie-taskbar/0.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    Check(WinHttpSetTimeouts(session, 1000, 1000, 1000, timeout));
+    HINTERNET session = GetSession();
     InternetHandle connection(WinHttpConnect(session, L"127.0.0.1", port, 0));
     const auto widePath = Wide(path);
     InternetHandle request(WinHttpOpenRequest(connection, L"GET", widePath.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
+    Check(WinHttpSetTimeouts(request, 1000, 1000, 1000, timeout));
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     Check(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)));
     Check(WinHttpSendRequest(request, L"Accept: application/json\r\n", static_cast<DWORD>(-1),

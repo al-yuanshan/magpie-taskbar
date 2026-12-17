@@ -1,9 +1,9 @@
 #include "options_dialog.h"
 #include <commctrl.h>
 #include <shellapi.h>
+#include <atomic>
 #include <memory>
 #include <set>
-#include <thread>
 #include <vector>
 #include "http.h"
 #include "route_model.h"
@@ -41,6 +41,14 @@ struct DialogState {
     std::wstring path;
     Settings initial;
     bool saved = false;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+};
+
+struct AsyncTask {
+    HWND dialog = nullptr;
+    unsigned port = 0;
+    std::shared_ptr<std::atomic<bool>> alive;
+    HMODULE module = nullptr;
 };
 
 struct TestResult {
@@ -147,23 +155,66 @@ Settings ReadControls(HWND dialog)
     return settings;
 }
 
-void LoadAgents(HWND dialog, unsigned port)
+void CALLBACK LoadAgentsCallback(PTP_CALLBACK_INSTANCE instance, void* context)
 {
-    std::thread([dialog, port] {
-        auto* agents = new std::vector<std::wstring>;
-        try {
-            const auto routes = ParseRoutes(Get(static_cast<unsigned short>(port),
-                "/v1/magpie/usage/requests?period=month&via=through&computer=this&limit=100&offset=0"), "", true);
-            std::set<std::string> unique;
-            for (const auto& route : routes)
-                if (!route.agent.empty() && unique.insert(route.agent).second) agents->push_back(Wide(route.agent));
-        } catch (...) {
-        }
-        if (!PostMessageW(dialog, WM_AGENTS_LOADED, 0, reinterpret_cast<LPARAM>(agents))) delete agents;
-    }).detach();
+    std::unique_ptr<AsyncTask> task(static_cast<AsyncTask*>(context));
+    FreeLibraryWhenCallbackReturns(instance, task->module);
+    auto* agents = new std::vector<std::wstring>;
+    try {
+        const auto routes = ParseRoutes(Get(static_cast<unsigned short>(task->port),
+            "/v1/magpie/usage/requests?period=month&via=through&computer=this&limit=100&offset=0"), "", true);
+        std::set<std::string> unique;
+        for (const auto& route : routes)
+            if (!route.agent.empty() && unique.insert(route.agent).second) agents->push_back(Wide(route.agent));
+    } catch (...) {
+    }
+    if (!task->alive || !task->alive->load() ||
+        !PostMessageW(task->dialog, WM_AGENTS_LOADED, 0, reinterpret_cast<LPARAM>(agents))) {
+        delete agents;
+    }
 }
 
-void TestConnection(HWND dialog)
+void CALLBACK TestConnectionCallback(PTP_CALLBACK_INSTANCE instance, void* context)
+{
+    std::unique_ptr<AsyncTask> task(static_cast<AsyncTask*>(context));
+    FreeLibraryWhenCallbackReturns(instance, task->module);
+    auto* result = new TestResult;
+    try {
+        const auto concurrency = ParseConcurrency(Get(static_cast<unsigned short>(task->port), "/v1/magpie/concurrency"));
+        result->success = true;
+        result->text = L"连接成功：网关请求 " + std::to_wstring(concurrency.requests) + L" 个，排队 " +
+            std::to_wstring(concurrency.waiting) + L" 个";
+    } catch (const std::exception& error) {
+        result->text = L"连接失败：" + Wide(error.what());
+    } catch (...) {
+        result->text = L"连接失败";
+    }
+    if (!task->alive || !task->alive->load() ||
+        !PostMessageW(task->dialog, WM_TEST_FINISHED, 0, reinterpret_cast<LPARAM>(result))) {
+        delete result;
+    }
+}
+
+void LoadAgents(HWND dialog, unsigned port, const std::shared_ptr<std::atomic<bool>>& alive)
+{
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&LoadAgentsCallback), &module)) {
+        return;
+    }
+    auto task = std::make_unique<AsyncTask>();
+    task->dialog = dialog;
+    task->port = port;
+    task->alive = alive;
+    task->module = module;
+    if (TrySubmitThreadpoolCallback(LoadAgentsCallback, task.get(), nullptr)) {
+        task.release();
+    } else {
+        FreeLibrary(module);
+    }
+}
+
+void TestConnection(HWND dialog, const std::shared_ptr<std::atomic<bool>>& alive)
 {
     const unsigned port = ReadNumber(dialog, ID_PORT);
     if (port < 1 || port > 65535) {
@@ -172,20 +223,25 @@ void TestConnection(HWND dialog)
     }
     EnableWindow(GetDlgItem(dialog, ID_TEST), FALSE);
     SetDlgItemTextW(dialog, ID_TEST_RESULT, L"正在连接…");
-    std::thread([dialog, port] {
-        auto* result = new TestResult;
-        try {
-            const auto concurrency = ParseConcurrency(Get(static_cast<unsigned short>(port), "/v1/magpie/concurrency"));
-            result->success = true;
-            result->text = L"连接成功：网关请求 " + std::to_wstring(concurrency.requests) + L" 个，排队 " +
-                std::to_wstring(concurrency.waiting) + L" 个";
-        } catch (const std::exception& error) {
-            result->text = L"连接失败：" + Wide(error.what());
-        } catch (...) {
-            result->text = L"连接失败";
-        }
-        if (!PostMessageW(dialog, WM_TEST_FINISHED, 0, reinterpret_cast<LPARAM>(result))) delete result;
-    }).detach();
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&TestConnectionCallback), &module)) {
+        EnableWindow(GetDlgItem(dialog, ID_TEST), TRUE);
+        SetDlgItemTextW(dialog, ID_TEST_RESULT, L"连接失败：无法启动后台任务");
+        return;
+    }
+    auto task = std::make_unique<AsyncTask>();
+    task->dialog = dialog;
+    task->port = port;
+    task->alive = alive;
+    task->module = module;
+    if (TrySubmitThreadpoolCallback(TestConnectionCallback, task.get(), nullptr)) {
+        task.release();
+    } else {
+        FreeLibrary(module);
+        EnableWindow(GetDlgItem(dialog, ID_TEST), TRUE);
+        SetDlgItemTextW(dialog, ID_TEST_RESULT, L"连接失败：无法启动后台任务");
+    }
 }
 
 void InitDialog(HWND dialog, DialogState& state)
@@ -222,7 +278,7 @@ void InitDialog(HWND dialog, DialogState& state)
     Create(dialog, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, DIALOG_WIDTH - 63, BUTTONS_TOP, 56, 14);
 
     ApplySettings(dialog, state.initial);
-    if (state.initial.port >= 1 && state.initial.port <= 65535) LoadAgents(dialog, state.initial.port);
+    if (state.initial.port >= 1 && state.initial.port <= 65535) LoadAgents(dialog, state.initial.port, state.alive);
 }
 
 bool Save(HWND dialog, DialogState& state)
@@ -265,9 +321,12 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
         std::unique_ptr<TestResult> result(reinterpret_cast<TestResult*>(lParam));
         SetDlgItemTextW(dialog, ID_TEST_RESULT, result->text.c_str());
         EnableWindow(GetDlgItem(dialog, ID_TEST), TRUE);
-        if (result->success) LoadAgents(dialog, ReadNumber(dialog, ID_PORT));
+        if (result->success && state) LoadAgents(dialog, ReadNumber(dialog, ID_PORT), state->alive);
         return TRUE;
     }
+    case WM_DESTROY:
+        if (state && state->alive) state->alive->store(false);
+        return FALSE;
     case WM_COMMAND:
         if (!state) break;
         switch (LOWORD(wParam)) {
@@ -278,7 +337,7 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
             EndDialog(dialog, IDCANCEL);
             return TRUE;
         case ID_TEST:
-            TestConnection(dialog);
+            TestConnection(dialog, state->alive);
             return TRUE;
         case ID_DEFAULTS:
             ApplySettings(dialog, Settings());

@@ -10,6 +10,24 @@ class Throughput {
 public:
     long long Sequence() const { return sequence_; }
 
+    std::string ActiveRequested(const std::string& agent, const std::string& provider) const
+    {
+        const ActiveRoute* agentMatch = nullptr;
+        const ActiveRoute* exactMatch = nullptr;
+        for (const auto& [id, route] : activeRoutes_) {
+            (void)id;
+            if (route.requested.empty()) continue;
+            if (!agent.empty() && route.agent != agent) continue;
+            if (!agentMatch || route.seq > agentMatch->seq) agentMatch = &route;
+            if (!provider.empty() && route.provider == provider) {
+                if (!exactMatch || route.seq > exactMatch->seq) exactMatch = &route;
+            }
+        }
+        if (exactMatch) return exactMatch->requested;
+        if (agentMatch) return agentMatch->requested;
+        return "";
+    }
+
     std::optional<double> Sample(const std::string& body, unsigned long long tick, unsigned interval)
     {
         const auto trace = Json::parse(body, nullptr, false);
@@ -24,7 +42,10 @@ public:
         if (process_ != 0 && process != process_ && sequence_ > 0 && sequence >= sequence_)
             return Reset();
         const bool sameTrace = process == process_ && sequence >= sequence_;
-        if (!sameTrace) counters_.clear();
+        if (!sameTrace) {
+            counters_.clear();
+            activeRoutes_.clear();
+        }
 
         const auto elapsed = tick > tick_ ? tick - tick_ : 0;
         const bool recent = elapsed > 0 && elapsed <= 2ull * interval + 5000;
@@ -58,21 +79,35 @@ public:
                     unmeasured = true;
                 }
             }
-            if (finished) counters_.erase(id);
-            else counters_[id] = current;
+            if (finished) {
+                counters_.erase(id);
+                activeRoutes_.erase(id);
+            } else {
+                counters_[id] = current;
+                const auto req = TraceRequestedModel(route);
+                if (!req.empty() || activeRoutes_.find(id) == activeRoutes_.end()) {
+                    activeRoutes_[id] = ActiveRoute{Text(route, "agent"), Text(route, "provider"), req, Integer(route, "seq")};
+                }
+            }
         }
 
         std::map<long long, Counter> retained;
-        if (!counters_.empty()) {
+        std::map<long long, ActiveRoute> retainedRoutes;
+        if (!counters_.empty() || !activeRoutes_.empty()) {
             for (const auto& id : trace["ids"]) {
                 if (!id.is_number_integer()) return Reset();
-                const auto found = counters_.find(id.get<long long>());
-                if (found == counters_.end()) continue;
-                retained.insert(*found);
-                if (found->second.tokens <= 0 || found->second.contentAt <= 0) unmeasured = true;
+                const auto key = id.get<long long>();
+                const auto found = counters_.find(key);
+                if (found != counters_.end()) {
+                    retained.insert(*found);
+                    if (found->second.tokens <= 0 || found->second.contentAt <= 0) unmeasured = true;
+                }
+                const auto foundRoute = activeRoutes_.find(key);
+                if (foundRoute != activeRoutes_.end()) retainedRoutes.insert(*foundRoute);
             }
         }
         counters_.swap(retained);
+        activeRoutes_.swap(retainedRoutes);
         tick_ = tick;
         wallMs_ = now;
         process_ = process;
@@ -98,6 +133,13 @@ private:
     struct Reading {
         double rate;
         unsigned long long tick;
+    };
+
+    struct ActiveRoute {
+        std::string agent;
+        std::string provider;
+        std::string requested;
+        long long seq = 0;
     };
 
     static long long Integer(const Json& object, const char* key)
@@ -166,6 +208,7 @@ private:
     }
 
     std::map<long long, Counter> counters_;
+    std::map<long long, ActiveRoute> activeRoutes_;
     std::optional<Reading> lastReading_;
     long long process_ = 0;
     long long sequence_ = 0;

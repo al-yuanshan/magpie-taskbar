@@ -199,6 +199,35 @@ int main(int argumentCount, char** arguments)
     const auto reparsed = magpie::ParseSettings(roundTrip);
     Require(reparsed.port == parsed.port && reparsed.agent == parsed.agent && reparsed.characters == parsed.characters &&
         reparsed.compactName == parsed.compactName && reparsed.refreshMs == parsed.refreshMs, "Settings round trip");
+
+    magpie::Route liveNoReq;
+    liveNoReq.agent = "codex";
+    liveNoReq.provider = "desktop";
+    magpie::Route liveWithReq = liveNoReq;
+    liveWithReq.requested = "group/direct-req";
+    magpie::Route histOther;
+    histOther.agent = "claude";
+    histOther.provider = "desktop";
+    histOther.requested = "group/other";
+    magpie::Route histSameAgent;
+    histSameAgent.agent = "codex";
+    histSameAgent.provider = "proxy";
+    histSameAgent.requested = "group/fallback";
+    magpie::Route histExact;
+    histExact.agent = "codex";
+    histExact.provider = "desktop";
+    histExact.requested = "group/exact";
+    const std::vector<magpie::Route> groupHistory{histOther, histSameAgent, histExact};
+    Require(magpie::ResolveLiveRequested(liveWithReq, "group/trace", groupHistory) == "group/direct-req",
+        "Prefer explicit req on live route");
+    Require(magpie::ResolveLiveRequested(liveNoReq, "group/trace", groupHistory) == "group/trace",
+        "Use trace requested model when live snapshot omits req");
+    Require(magpie::ResolveLiveRequested(liveNoReq, "", groupHistory) == "group/exact",
+        "Fallback to history matching agent and provider");
+    Require(magpie::ResolveLiveRequested(liveNoReq, "", {histOther, histSameAgent}) == "group/fallback",
+        "Fallback to history matching agent when provider differs");
+    Require(magpie::ResolveLiveRequested(liveNoReq, "", {histOther}).empty(),
+        "Return empty when neither trace nor history matches");
     if (argumentCount == 3) {
         for (int index = 1; index <= 2; ++index) {
             std::ifstream input(arguments[index]);

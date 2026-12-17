@@ -53,11 +53,6 @@ jobs:
             echo "Failed to parse VERSION from CMakeLists.txt" >&2
             exit 1
           fi
-          PLUGIN_VER=$(sed -nE 's/.*case TMI_VERSION: return L"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' src/magpie_plugin.cpp | tr -d '\r')
-          if [ "$PLUGIN_VER" != "$VERSION" ]; then
-            echo "Version mismatch: CMakeLists.txt=$VERSION vs src/magpie_plugin.cpp=$PLUGIN_VER" >&2
-            exit 1
-          fi
           TAG="v${VERSION}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
