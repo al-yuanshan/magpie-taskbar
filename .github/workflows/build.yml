@@ -2,7 +2,11 @@ name: build
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -15,7 +19,79 @@ jobs:
       - name: Build and test
         shell: pwsh
         run: ./build.ps1 -Architecture ${{ matrix.arch }}
+      - name: Package
+        shell: pwsh
+        run: |
+          $cmake = Get-Content CMakeLists.txt -Raw
+          if ($cmake -notmatch 'project\(magpie-taskbar\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw 'Cannot parse version from CMakeLists.txt'
+          }
+          $version = $Matches[1]
+          ./package.ps1 -Version $version -Architecture ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: magpie-taskbar-${{ matrix.arch }}
           path: dist/${{ matrix.arch }}/magpie-taskbar.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.arch }}
+          path: dist/release/*.zip
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check version and tag
+        id: ver
+        run: |
+          VERSION=$(sed -nE 's/^project\(magpie-taskbar VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | tr -d '\r')
+          if [ -z "$VERSION" ]; then
+            echo "Failed to parse VERSION from CMakeLists.txt" >&2
+            exit 1
+          fi
+          PLUGIN_VER=$(sed -nE 's/.*case TMI_VERSION: return L"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' src/magpie_plugin.cpp | tr -d '\r')
+          if [ "$PLUGIN_VER" != "$VERSION" ]; then
+            echo "Version mismatch: CMakeLists.txt=$VERSION vs src/magpie_plugin.cpp=$PLUGIN_VER" >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.ver.outputs.exists == 'false'
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: assets
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd assets
+          sha256sum *.zip > SHA256SUMS.txt
+          cd ..
+          TAG="${{ steps.ver.outputs.tag }}"
+          NOTES_FILE="docs/release-notes/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            gh release create "$TAG" assets/* \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          else
+            gh release create "$TAG" assets/* \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes \
+              --latest
+          fi
