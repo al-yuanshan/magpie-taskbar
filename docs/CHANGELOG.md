@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.4.5
+
+- 修复活动请求期间 `GRP` 显示为 `-` 的问题：优先复用 `/v1/magpie/trace` 活跃路由分组信息，未命中时回退匹配近期历史请求。
+- 优化运行时稳定性：复用 WinHTTP 会话、设置窗口后台任务改为防 DLL 卸载的线程池回调、按修改时间缓存 `.ini` 配置、本地 JSON 读取加 64KB 上限并保留上次有效汇率防币种闪烁。
+- 版本号收敛至 `CMakeLists.txt` 单一来源（自动注入 `TMI_VERSION` 与 `User-Agent`），并修复 `FormatCost` 的 C++20 `u8` 兼容问题。
+- 将 `THIRD_PARTY_NOTICES.md` 合并至根目录 `README.md` 与发布包 `README.md`（`docs/INSTALL.md`），删除独立文件并同步更新打包脚本。
+
 ## 0.4.4
 
 - 修复未打开 Magpie 界面时 `QTA` 与上游 `COST` 停留在旧缓存不刷新的问题：改为后台每 60 秒异步请求 `/v1/magpie/quotas` 主动刷新，首次启动仍先读取缓存快速出数，且不阻塞主刷新线程。
