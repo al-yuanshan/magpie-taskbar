@@ -268,22 +268,46 @@ private:
         configLoaded_ = true;
         return cachedConfig_;
     }
-    static std::wstring Details(const magpie::Route& route) {
-        std::string text = "\n代理：" + route.agent + "\n实际模型：" + magpie::RouteText(route, false);
-        if (!route.requested.empty()) text += "\n请求模型或分组：" + route.requested;
-        if (!route.upstream.empty()) text += "\n上游：" + route.upstream;
-        if (!route.time.empty()) text += "\n请求时间：" + route.time;
-        if (!route.phase.empty()) text += "\n阶段：" + magpie::PhaseText(route.phase);
-        if (route.fallback) text += "\n降级：是";
-        if (route.status) text += "\nHTTP: " + std::to_string(route.status);
-        if (route.ms > 0) text += "\n总耗时：" + magpie::FormatLatency(route.ms);
-        if (route.ttftMs > 0) text += "\n首字延迟：" + magpie::FormatLatency(route.ttftMs);
+    static std::wstring RouteSummaryLine(const magpie::Route& route) {
+        std::string text = (route.agent.empty() ? "-" : route.agent) + " · " + magpie::RouteText(route, true);
+        if (!route.provider.empty()) text += " · " + route.provider;
+        if (!route.phase.empty()) text += "（" + magpie::PhaseText(route.phase) + "）";
         return magpie::Wide(text);
+    }
+    static std::wstring CompactQuotaDetail(const std::wstring& detail) {
+        const std::wstring prefix = L"额度所属供应商：";
+        if (detail.rfind(prefix, 0) != 0) return detail;
+        const size_t newline = detail.find(L'\n');
+        const std::wstring provider = newline == std::wstring::npos
+            ? detail.substr(prefix.size())
+            : detail.substr(prefix.size(), newline - prefix.size());
+        std::wstring result = L"额度（" + provider + L"）";
+        if (newline == std::wstring::npos) return result;
+        std::wstring body;
+        size_t pos = newline + 1;
+        while (pos < detail.size()) {
+            const size_t nextLine = detail.find(L'\n', pos);
+            std::wstring line = nextLine == std::wstring::npos
+                ? detail.substr(pos)
+                : detail.substr(pos, nextLine - pos);
+            size_t start = 0;
+            while (start < line.size() && line[start] == L' ') ++start;
+            line.erase(0, start);
+            const size_t colon = line.find(L'：');
+            if (colon != std::wstring::npos) line[colon] = L' ';
+            if (!line.empty()) {
+                if (!body.empty()) body += L"；";
+                body += line;
+            }
+            if (nextLine == std::wstring::npos) break;
+            pos = nextLine + 1;
+        }
+        return body.empty() ? result : result + L"：" + body;
     }
     void Refresh() noexcept {
         unsigned interval = 2000;
         Display next;
-        std::wstring activeDetails;
+        std::wstring concurrencyError;
         try {
             if (reload_.exchange(false)) {
                 historyAt_ = quotaAt_ = usageAt_ = 0;
@@ -299,27 +323,20 @@ private:
             const ULONGLONG now = GetTickCount64();
             const auto live = magpie::ParseRoutes(magpie::Get(config.port, "/v1/magpie/route-events/snapshot"), config.agent, false);
             next.values[ITEM_ACTIVE] = std::to_wstring(live.size());
-            next.tooltip = L"Magpie (127.0.0.1:" + std::to_wstring(config.port) + L")\n活动请求数：" + next.values[ITEM_ACTIVE];
-            if (!config.agent.empty()) next.tooltip += L"\n代理筛选：" + magpie::Wide(config.agent);
 
             try {
                 const auto trace = magpie::Get(config.port, "/v1/magpie/trace?after=" + std::to_string(throughput_.Sequence()));
                 const auto rate = throughput_.Sample(trace, GetTickCount64(), interval);
                 if (rate) next.values[ITEM_THROUGHPUT] = *rate > 0 ? magpie::Wide(magpie::FormatSpeed(*rate, false)) : L"0T/S";
-                next.tooltip += L"\n全局输出速度估算：" + next.values[ITEM_THROUGHPUT] +
-                    L"（所有代理，按最新采样计算，短暂无新增可计输出时保留上次读数）";
             } catch (const std::exception&) {
                 throughput_ = {};
-                next.tooltip += L"\n全局输出速度估算不可用";
             }
 
             try {
                 const auto concurrency = magpie::ParseConcurrency(magpie::Get(config.port, "/v1/magpie/concurrency"));
                 next.values[ITEM_WAITING] = std::to_wstring(concurrency.waiting);
-                next.tooltip += L"\n排队请求数：" + std::to_wstring(concurrency.waiting) + L"\n网关请求数：" + std::to_wstring(concurrency.requests);
-                if (concurrency.tools) next.tooltip += L"\n等待工具结果：" + std::to_wstring(concurrency.tools);
             } catch (const std::exception& error) {
-                next.tooltip += L"\n并发信息获取失败：" + magpie::Wide(error.what());
+                concurrencyError = magpie::Wide(error.what());
             }
 
             if (live.empty() || now - historyAt_ >= 15000 || history_.empty()) {
@@ -342,53 +359,22 @@ private:
                     *newest, throughput_.ActiveRequested(newest->agent, newest->provider), history_);
                 next.values[ITEM_GROUP] = magpie::Wide(magpie::ExtractGroupName(requested));
                 next.values[ITEM_AGENT] = magpie::Wide(magpie::FormatProvider(newest->agent));
-                activeDetails = L"\n正在处理的路由（最多显示 10 条）：";
-                for (size_t index = 0; index < live.size() && index < 10; ++index)
-                    activeDetails += L"\n---" + Details(live[index]);
             } else if (!history_.empty()) {
                 currentModel = magpie::ModelKey(history_.front());
                 next.values[ITEM_MODEL] = magpie::Wide(magpie::RouteText(history_.front(), config.compactName));
                 next.values[ITEM_PROVIDER] = magpie::Wide(magpie::FormatProvider(history_.front().provider));
                 next.values[ITEM_GROUP] = magpie::Wide(magpie::ExtractGroupName(history_.front().requested));
                 next.values[ITEM_AGENT] = magpie::Wide(magpie::FormatProvider(history_.front().agent));
-                next.tooltip += L"\n最近完成的请求：" + Details(history_.front());
-            } else {
-                next.tooltip += historyError_.empty() ? L"\n最近 30 天没有网关请求。" : L"\n历史记录获取失败：" + historyError_;
             }
 
             if (!history_.empty()) {
                 next.values[ITEM_LATENCY] = magpie::Wide(magpie::FormatLatency(history_.front().ttftMs));
-                next.tooltip += L"\n最近请求测速说明：" + magpie::Wide(history_.front().speedReason) +
-                    L"\n上次请求代理：" + magpie::Wide(magpie::FormatProvider(history_.front().agent)) +
-                    L"\n上次请求模型：" + magpie::Wide(magpie::RouteText(history_.front(), config.compactName)) +
-                    L"\n上次请求时间：" + magpie::Wide(history_.front().time) +
-                    L"\n上次首字延迟：" + next.values[ITEM_LATENCY] +
-                    L"\n上次总耗时：" + magpie::Wide(magpie::FormatLatency(history_.front().ms)) +
-                    L"\n上次请求结果：" + magpie::Wide(magpie::StatusDescription(magpie::StatusText({history_.front()})));
             }
             const auto speed = magpie::SummarizeSpeed(history_, currentModel);
             if (speed.samples) {
                 next.values[ITEM_SPEED] = magpie::Wide(magpie::FormatSpeed(speed.speed, speed.estimated));
-                next.tooltip += L"\n输出速度（令牌/秒）：" + next.values[ITEM_SPEED] +
-                    L"\n测速模型：" + magpie::Wide(magpie::RouteText(*speed.latest, config.compactName)) +
-                    L"\n测速样本：" + std::to_wstring(speed.samples) + L" 条，按令牌加权平均" +
-                    (speed.estimated ? L"（样本不足 3 条，仅供参考）" : L"") +
-                    L"\n单条范围：" + magpie::Wide(magpie::FormatSpeed(speed.minSpeed, false)) + L" ~ " +
-                    magpie::Wide(magpie::FormatSpeed(speed.maxSpeed, false)) +
-                    L"\n最新样本时间：" + magpie::Wide(speed.latest->time) +
-                    L"\n测速口径：首个令牌到请求结束，包含思考令牌";
-            } else {
-                next.tooltip += currentModel.empty() ? L"\n输出速度：没有可测速的模型。"
-                    : L"\n输出速度：当前模型在最近 20 条网关请求中没有有效测速样本。";
             }
-            if (speed.excluded) {
-                next.tooltip += L"\n排除样本：" + std::to_wstring(speed.excluded) + L" 条";
-                for (const auto& [reason, count] : speed.reasons)
-                    next.tooltip += L"\n  " + magpie::Wide(reason) + L"：" + std::to_wstring(count) + L" 条";
-            }
-            if (!historyError_.empty()) next.tooltip += L"\n历史刷新失败，以上数据可能已过期：" + historyError_;
             next.values[ITEM_STATUS] = magpie::Wide(magpie::StatusText(live));
-            next.tooltip += L"\n当前状态：" + magpie::Wide(magpie::StatusDescription(magpie::StatusText(live)));
 
             if (quotaAt_ == 0) {
                 try {
@@ -409,8 +395,6 @@ private:
                 quota = quota_;
             }
             next.values[ITEM_QUOTA] = quota.text;
-            if (!quota.detail.empty()) next.tooltip += L"\n" + quota.detail;
-            if (!quota.error.empty()) next.tooltip += L"\n额度获取失败：" + quota.error;
 
             if (now - usageAt_ >= 30000 || usageAt_ == 0) {
                 try {
@@ -421,9 +405,9 @@ private:
                         cnyRate_ = magpie::UsageCnyRate(*currencySettings, *exchangeRate);
                     usageCost_ = magpie::Wide(magpie::FormatCost(usage.cost, cnyRate_));
                     usageTokens_ = magpie::Wide(magpie::FormatCount(usage.input + usage.output));
-                    usageDetail_ = L"今日用量（所有代理）：" + std::to_wstring(usage.calls) + L" 次请求，" +
-                        std::to_wstring(usage.errors) + L" 次错误\n费用：" + usageCost_ + L"\n输入令牌：" +
-                        magpie::Wide(magpie::FormatCount(usage.input)) + L"\n输出令牌：" + magpie::Wide(magpie::FormatCount(usage.output));
+                    usageDetail_ = usageCost_ + L"（" + std::to_wstring(usage.calls) + L" 次" +
+                        (usage.errors ? L"，错 " + std::to_wstring(usage.errors) : L"") +
+                        L"，TOK " + usageTokens_ + L"）";
                     usageError_.clear();
                 } catch (const std::exception& error) {
                     usageCost_ = usageTokens_ = L"-";
@@ -432,17 +416,48 @@ private:
                 }
                 usageAt_ = now;
             }
+            std::wstring upstreamCost;
             if (quota.hasSpent) {
-                const std::wstring upstreamCost = magpie::Wide(magpie::FormatQuotaCost(quota.spentAmount, quota.spentUnit, cnyRate_));
+                upstreamCost = magpie::Wide(magpie::FormatQuotaCost(quota.spentAmount, quota.spentUnit, cnyRate_));
                 next.values[ITEM_COST] = upstreamCost;
-                next.tooltip += L"\n上游消费（" + quota.spentLabel + L"）：" + upstreamCost;
             } else {
                 next.values[ITEM_COST] = usageCost_;
             }
             next.values[ITEM_TOKENS] = usageTokens_;
-            if (!usageDetail_.empty()) next.tooltip += L"\n" + usageDetail_;
-            if (!usageError_.empty()) next.tooltip += L"\n用量获取失败：" + usageError_;
-            next.tooltip += activeDetails;
+
+            next.tooltip = L"Magpie :" + std::to_wstring(config.port) + L" · " + next.values[ITEM_STATUS] +
+                L" · 活动 " + next.values[ITEM_ACTIVE] + L" / 排队 " + next.values[ITEM_WAITING];
+            if (!config.agent.empty()) next.tooltip += L" · 筛选 " + magpie::Wide(config.agent);
+            if (!live.empty()) {
+                next.tooltip += L"\n当前：" + next.values[ITEM_MODEL] + L" · " + next.values[ITEM_PROVIDER] +
+                    L" · " + next.values[ITEM_GROUP] + L" · " + next.values[ITEM_AGENT];
+            } else if (!history_.empty()) {
+                next.tooltip += L"\n最近：" + next.values[ITEM_MODEL] + L" · " + next.values[ITEM_PROVIDER] +
+                    L" · " + next.values[ITEM_GROUP] + L" · " + next.values[ITEM_AGENT];
+            } else {
+                next.tooltip += L"\n暂无网关请求";
+            }
+            next.tooltip += L"\n速度：TPS " + next.values[ITEM_SPEED] +
+                (speed.samples ? L"（" + std::to_wstring(speed.samples) + L" 条）" : L"") +
+                L" · TOTAL " + next.values[ITEM_THROUGHPUT] + L" · 首字 " + next.values[ITEM_LATENCY];
+            if (!quota.detail.empty()) next.tooltip += L"\n" + CompactQuotaDetail(quota.detail);
+            if (quota.hasSpent || !usageDetail_.empty()) {
+                next.tooltip += L"\n用量：";
+                if (quota.hasSpent) next.tooltip += L"上游 " + upstreamCost;
+                if (quota.hasSpent && !usageDetail_.empty()) next.tooltip += L" · ";
+                if (!usageDetail_.empty()) next.tooltip += L"今日 " + usageDetail_;
+            }
+            if (!live.empty()) {
+                next.tooltip += L"\n进行中：";
+                for (size_t index = 0; index < live.size() && index < 3; ++index)
+                    next.tooltip += L"\n  - " + RouteSummaryLine(live[index]);
+                if (live.size() > 3)
+                    next.tooltip += L"\n  … 等共 " + std::to_wstring(live.size()) + L" 条";
+            }
+            if (!concurrencyError.empty()) next.tooltip += L"\n并发失败：" + concurrencyError;
+            if (!historyError_.empty()) next.tooltip += L"\n历史失败：" + historyError_;
+            if (!quota.error.empty()) next.tooltip += L"\n额度失败：" + quota.error;
+            if (!usageError_.empty()) next.tooltip += L"\n用量失败：" + usageError_;
         } catch (const std::exception& error) {
             next = Display();
             next.values.fill(L"-");
