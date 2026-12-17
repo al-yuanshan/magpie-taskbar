@@ -62,6 +62,42 @@ int main(int argumentCount, char** arguments)
     const auto worstQuota = magpie::ParseQuota(R"({"data":[{"provider":"a","windows":[{"name":"5h","used":12.4},{"name":"week","used":71.6},{"name":"free","used":99,"unlimited":true}]}]})");
     Require(worstQuota.text == "WEEK 72%", "Show the most used finite window");
     Require(magpie::ParseQuota(R"({"data":[]})").text == "-", "No quota cards");
+    const auto apiQuota = magpie::ParseQuota(R"({"data":[{"provider":"desktop","kind":"balance","last":true,"windows":[{"name":"1 day","used":0.7512550666666667,"remaining":99.24874493333333,"amount":1.1268826,"limit":150,"unit":"USD"}]}]})");
+    Require(apiQuota.text == "$148.87", "Show remaining quota for API balance upstream");
+    Require(apiQuota.hasSpent && std::abs(apiQuota.spentAmount - 1.1268826) < 1e-6 &&
+        apiQuota.spentUnit == "USD" && apiQuota.spentLabel == "desktop · 1 day",
+        "Extract upstream spent amount for API balance upstream");
+    Require(magpie::FormatQuotaCost(apiQuota.spentAmount, apiQuota.spentUnit, 0.0) == "$1.13",
+        "Format upstream USD cost");
+    Require(magpie::FormatQuotaCost(apiQuota.spentAmount, apiQuota.spentUnit, 7.2) == u8"¥8.11",
+        "Convert upstream USD cost to CNY when enabled");
+    Require(apiQuota.detail.find("剩余 $148.87 / $150") != std::string::npos &&
+        apiQuota.detail.find("已用 $1.13") != std::string::npos,
+        "Include remaining and spent details in tooltip");
+
+    const auto cnyApiQuota = magpie::ParseQuota(R"({"data":[{"provider":"cn","kind":"balance","last":true,"windows":[{"name":"month","used":12.5,"amount":12.5,"limit":100,"unit":"CNY"}]}]})");
+    Require(cnyApiQuota.text == u8"¥87.50", "Show remaining CNY quota");
+    Require(magpie::FormatQuotaCost(cnyApiQuota.spentAmount, cnyApiQuota.spentUnit, 7.2) == u8"¥12.50",
+        "Do not double-convert CNY upstream cost");
+
+    const auto overCapQuota = magpie::ParseQuota(R"({"data":[{"provider":"desktop","kind":"balance","last":true,"windows":[{"name":"1 day","used":105,"amount":155,"limit":150,"unit":"USD"}]}]})");
+    Require(overCapQuota.text == "$0.00", "Clamp remaining quota to zero when over limit");
+
+    const auto walletQuota = magpie::ParseQuota(R"({"data":[{"provider":"wallet","kind":"balance","last":true,"windows":[{"name":"wallet","balance":42.5,"unit":"USD"}]}]})");
+    Require(walletQuota.text == "$42.50" && !walletQuota.hasSpent,
+        "Show prepaid wallet balance when no amount/limit");
+
+    const auto topBalanceQuota = magpie::ParseQuota(R"({"data":[{"provider":"guoyu","kind":"balance","last":true,"windows":[],"balance":"$91.19"}]})");
+    Require(topBalanceQuota.text == "$91.19" && !topBalanceQuota.hasSpent,
+        "Fallback to top-level balance for API card without windows");
+
+    const auto subQuota = magpie::ParseQuota(R"({"data":[{"provider":"codex","kind":"subscription","last":true,"windows":[{"name":"5h","used":33,"amount":0,"limit":0}]}]})");
+    Require(subQuota.text == "5H 33%" && !subQuota.hasSpent,
+        "Show percentage for subscription account");
+
+    const auto planQuota = magpie::ParseQuota(R"({"data":[{"provider":"plan","kind":"plan","last":true,"windows":[{"name":"extra","used":100,"text":true,"display":"$5.00"},{"name":"week","used":40.2}]}]})");
+    Require(planQuota.text == "WEEK 40%" && !planQuota.hasSpent,
+        "Ignore text-only windows and show percentage for plan account");
     const auto usage = magpie::ParseUsage(R"({"calls":383,"errors":9,"input":2991277,"output":222723,"cost":8.836482})");
     Require(usage.calls == 383 && usage.errors == 9, "Parse usage counts");
     Require(magpie::FormatCost(usage.cost) == "$8.84", "Format cost");

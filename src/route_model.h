@@ -279,6 +279,10 @@ inline Concurrency ParseConcurrency(const std::string& body)
 struct Quota {
     std::string text = "-";
     std::string detail;
+    bool hasSpent = false;
+    double spentAmount = 0.0;
+    std::string spentUnit;
+    std::string spentLabel;
 };
 
 inline std::string Percent(double value)
@@ -286,6 +290,26 @@ inline std::string Percent(double value)
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), "%.0f%%", std::round(value));
     return buffer;
+}
+
+inline std::string FormatQuotaAmount(double value, const std::string& unit, bool trimWhole = false)
+{
+    if (!std::isfinite(value))
+        return "-";
+    const double amount = value < 0 ? 0.0 : value;
+    char buffer[32];
+    if (amount >= 1000 || (trimWhole && std::abs(amount - std::round(amount)) < 1e-6))
+        std::snprintf(buffer, sizeof(buffer), "%.0f", amount);
+    else
+        std::snprintf(buffer, sizeof(buffer), "%.2f", amount);
+    const std::string upper = ToUpper(unit);
+    if (upper == "USD" || unit == "$")
+        return std::string("$") + buffer;
+    if (upper == "CNY" || upper == "RMB" || unit == "\xC2\xA5")
+        return std::string("\xC2\xA5") + buffer;
+    if (unit.empty())
+        return std::string(buffer);
+    return std::string(buffer) + " " + unit;
 }
 
 inline Quota ParseQuota(const std::string& body)
@@ -302,22 +326,109 @@ inline Quota ParseQuota(const std::string& body)
     Quota quota;
     if (!chosen)
         return quota;
-    quota.detail = "额度所属供应商：" + Text(*chosen, "provider");
-    const Json* worst = nullptr;
+    const std::string provider = Text(*chosen, "provider");
+    const std::string kind = Text(*chosen, "kind");
+    const bool isBalance = (kind == "balance");
+    quota.detail = "额度所属供应商：" + provider;
+    const auto balance = Text(*chosen, "balance");
     const auto windows = chosen->find("windows");
+
+    if (isBalance) {
+        const Json* primary = nullptr;
+        double primaryUsed = -1.0;
+        bool primaryHasUsed = false;
+        auto finiteNumber = [](const Json& object, const char* key, double& out) {
+            const auto found = object.find(key);
+            if (found == object.end() || !found->is_number()) return false;
+            const double val = found->get<double>();
+            if (!std::isfinite(val)) return false;
+            out = val;
+            return true;
+        };
+        if (windows != chosen->end() && windows->is_array()) {
+            for (const auto& window : *windows) {
+                if (!window.is_object() || Bool(window, "unlimited"))
+                    continue;
+                double amountVal = 0.0, limitVal = 0.0, winBalanceVal = 0.0, usedVal = 0.0;
+                const bool hasAmount = finiteNumber(window, "amount", amountVal) && amountVal >= 0;
+                const bool hasLimit = finiteNumber(window, "limit", limitVal) && limitVal > 0;
+                const bool hasWinBalance = finiteNumber(window, "balance", winBalanceVal);
+                const bool hasUsed = finiteNumber(window, "used", usedVal);
+                const std::string wname = Text(window, "name");
+                const std::string unit = Text(window, "unit");
+                const std::string display = Text(window, "display");
+
+                if (hasAmount && hasLimit) {
+                    const double rem = std::max(0.0, limitVal - amountVal);
+                    quota.detail += "\n  " + wname + "：剩余 " + FormatQuotaAmount(rem, unit) + " / " +
+                        FormatQuotaAmount(limitVal, unit, true) + "（已用 " + FormatQuotaAmount(amountVal, unit) +
+                        (hasUsed ? "，" + Percent(usedVal) : "") + "）";
+                } else if (hasWinBalance) {
+                    quota.detail += "\n  " + wname + "：剩余 " + FormatQuotaAmount(winBalanceVal, unit);
+                } else if (!display.empty()) {
+                    quota.detail += "\n  " + wname + "：" + display;
+                } else if (hasUsed) {
+                    quota.detail += "\n  " + wname + "：已用 " + Percent(usedVal);
+                }
+
+                if (hasUsed) {
+                    if (!primary || !primaryHasUsed || usedVal > primaryUsed) {
+                        primary = &window;
+                        primaryUsed = usedVal;
+                        primaryHasUsed = true;
+                    }
+                } else if (!primary && ((hasAmount && hasLimit) || hasWinBalance || !display.empty())) {
+                    primary = &window;
+                }
+            }
+        }
+        if (!balance.empty())
+            quota.detail += "\n  余额：" + balance;
+        if (primary) {
+            double amountVal = 0.0, limitVal = 0.0, winBalanceVal = 0.0;
+            const bool hasAmount = finiteNumber(*primary, "amount", amountVal) && amountVal >= 0;
+            const bool hasLimit = finiteNumber(*primary, "limit", limitVal) && limitVal > 0;
+            const bool hasWinBalance = finiteNumber(*primary, "balance", winBalanceVal);
+            const std::string wname = Text(*primary, "name");
+            const std::string unit = Text(*primary, "unit");
+            const std::string display = Text(*primary, "display");
+            if (hasAmount) {
+                quota.hasSpent = true;
+                quota.spentAmount = amountVal;
+                quota.spentUnit = unit;
+                quota.spentLabel = provider + (wname.empty() ? "" : " · " + wname);
+            }
+            if (hasAmount && hasLimit) {
+                quota.text = FormatQuotaAmount(std::max(0.0, limitVal - amountVal), unit);
+            } else if (hasWinBalance) {
+                quota.text = FormatQuotaAmount(winBalanceVal, unit);
+            } else if (!display.empty()) {
+                quota.text = display;
+            } else if (!balance.empty()) {
+                quota.text = balance;
+            }
+        } else if (!balance.empty()) {
+            quota.text = balance;
+        }
+        return quota;
+    }
+
+    const Json* worst = nullptr;
     if (windows != chosen->end() && windows->is_array()) {
         for (const auto& window : *windows) {
-            if (!window.is_object() || Bool(window, "unlimited"))
+            if (!window.is_object() || Bool(window, "unlimited") || Bool(window, "text"))
                 continue;
             const auto used = window.find("used");
             if (used == window.end() || !used->is_number())
                 continue;
-            quota.detail += "\n  " + Text(window, "name") + "：已用 " + Percent(used->get<double>());
-            if (!worst || used->get<double>() > Number(*worst, "used"))
+            const double usedVal = used->get<double>();
+            if (!std::isfinite(usedVal))
+                continue;
+            quota.detail += "\n  " + Text(window, "name") + "：已用 " + Percent(usedVal);
+            if (!worst || usedVal > Number(*worst, "used"))
                 worst = &window;
         }
     }
-    const auto balance = Text(*chosen, "balance");
     if (!balance.empty())
         quota.detail += "\n  余额：" + balance;
     if (worst) {
@@ -364,6 +475,14 @@ inline std::string FormatCost(double cost, double cnyRate = 0.0)
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), amount >= 1000 ? "%.0f" : "%.2f", amount);
     return std::string(inYuan ? u8"¥" : "$") + buffer;
+}
+
+inline std::string FormatQuotaCost(double amount, const std::string& unit, double cnyRate = 0.0)
+{
+    const std::string upper = ToUpper(unit);
+    if (upper == "USD" || unit == "$" || unit.empty())
+        return FormatCost(amount, cnyRate);
+    return FormatQuotaAmount(amount, unit, false);
 }
 
 inline std::string FormatCount(long long count)

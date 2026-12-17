@@ -193,6 +193,10 @@ private:
                 historyAt_ = quotaAt_ = usageAt_ = 0;
                 history_.clear();
                 throughput_ = {};
+                quotaHasSpent_ = false;
+                quotaSpentAmount_ = 0.0;
+                quotaSpentUnit_.clear();
+                quotaSpentLabel_.clear();
             }
             const Config config = ReadConfig();
             interval = config.interval;
@@ -295,10 +299,18 @@ private:
                     const auto quota = magpie::ParseQuota(magpie::Get(config.port, "/v1/magpie/quotas?kept=1"));
                     quotaText_ = magpie::Wide(quota.text);
                     quotaDetail_ = magpie::Wide(quota.detail);
+                    quotaHasSpent_ = quota.hasSpent;
+                    quotaSpentAmount_ = quota.spentAmount;
+                    quotaSpentUnit_ = quota.spentUnit;
+                    quotaSpentLabel_ = magpie::Wide(quota.spentLabel);
                     quotaError_.clear();
                 } catch (const std::exception& error) {
                     quotaText_ = L"-";
                     quotaDetail_.clear();
+                    quotaHasSpent_ = false;
+                    quotaSpentAmount_ = 0.0;
+                    quotaSpentUnit_.clear();
+                    quotaSpentLabel_.clear();
                     quotaError_ = magpie::Wide(error.what());
                 }
                 quotaAt_ = now;
@@ -312,7 +324,8 @@ private:
                     const auto usage = magpie::ParseUsage(magpie::Get(config.port, "/v1/magpie/usage?period=today"));
                     const auto currencySettings = ReadMagpieJson(L"XDG_CONFIG_HOME", L".config", L"settings.json");
                     const auto exchangeRate = ReadMagpieJson(L"XDG_CACHE_HOME", L".cache", L"fxrate.json");
-                    usageCost_ = magpie::Wide(magpie::FormatCost(usage.cost, magpie::UsageCnyRate(currencySettings, exchangeRate)));
+                    cnyRate_ = magpie::UsageCnyRate(currencySettings, exchangeRate);
+                    usageCost_ = magpie::Wide(magpie::FormatCost(usage.cost, cnyRate_));
                     usageTokens_ = magpie::Wide(magpie::FormatCount(usage.input + usage.output));
                     usageDetail_ = L"今日用量（所有代理）：" + std::to_wstring(usage.calls) + L" 次请求，" +
                         std::to_wstring(usage.errors) + L" 次错误\n费用：" + usageCost_ + L"\n输入令牌：" +
@@ -325,7 +338,13 @@ private:
                 }
                 usageAt_ = now;
             }
-            next.values[ITEM_COST] = usageCost_;
+            if (quotaHasSpent_) {
+                const std::wstring upstreamCost = magpie::Wide(magpie::FormatQuotaCost(quotaSpentAmount_, quotaSpentUnit_, cnyRate_));
+                next.values[ITEM_COST] = upstreamCost;
+                next.tooltip += L"\n上游消费（" + quotaSpentLabel_ + L"）：" + upstreamCost;
+            } else {
+                next.values[ITEM_COST] = usageCost_;
+            }
             next.values[ITEM_TOKENS] = usageTokens_;
             if (!usageDetail_.empty()) next.tooltip += L"\n" + usageDetail_;
             if (!usageError_.empty()) next.tooltip += L"\n用量获取失败：" + usageError_;
@@ -337,10 +356,18 @@ private:
             next.tooltip = L"Magpie 连接失败：" + magpie::Wide(error.what()) + L"\n请检查 Magpie 是否运行、端口是否正确，以及版本是否支持路由事件接口。";
             historyAt_ = quotaAt_ = usageAt_ = 0;
             throughput_ = {};
+            quotaHasSpent_ = false;
+            quotaSpentAmount_ = 0.0;
+            quotaSpentUnit_.clear();
+            quotaSpentLabel_.clear();
         } catch (...) {
             next.values.fill(L"-");
             next.values[ITEM_STATUS] = L"OFFLINE";
             throughput_ = {};
+            quotaHasSpent_ = false;
+            quotaSpentAmount_ = 0.0;
+            quotaSpentUnit_.clear();
+            quotaSpentLabel_.clear();
         }
         try {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -355,7 +382,11 @@ private:
     Display display_;
     std::vector<magpie::Route> history_;
     magpie::Throughput throughput_;
-    std::wstring historyError_, quotaText_ = L"-", quotaDetail_, quotaError_, usageCost_ = L"-", usageTokens_ = L"-", usageDetail_, usageError_;
+    std::wstring historyError_, quotaText_ = L"-", quotaDetail_, quotaError_, quotaSpentLabel_, usageCost_ = L"-", usageTokens_ = L"-", usageDetail_, usageError_;
+    bool quotaHasSpent_ = false;
+    double quotaSpentAmount_ = 0.0;
+    double cnyRate_ = 0.0;
+    std::string quotaSpentUnit_;
     ULONGLONG historyAt_ = 0, quotaAt_ = 0, usageAt_ = 0;
     std::atomic<bool> busy_{false};
     std::atomic<bool> reload_{false};
