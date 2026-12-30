@@ -285,7 +285,7 @@ inline std::string PercentEncode(const std::string& value)
 
 inline std::string HistoryPath(const std::string& agent)
 {
-    std::string path = "/v1/magpie/usage/requests?period=month&via=through&computer=this&limit=20&offset=0";
+    std::string path = "/v1/magpie/usage/requests?period=30d&via=through&computer=this&limit=20&offset=0";
     if (!agent.empty())
         path += "&agent=" + PercentEncode(agent);
     return path;

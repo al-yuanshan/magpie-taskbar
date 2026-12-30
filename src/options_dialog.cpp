@@ -162,7 +162,7 @@ void CALLBACK LoadAgentsCallback(PTP_CALLBACK_INSTANCE instance, void* context)
     auto* agents = new std::vector<std::wstring>;
     try {
         const auto routes = ParseRoutes(Get(static_cast<unsigned short>(task->port),
-            "/v1/magpie/usage/requests?period=month&via=through&computer=this&limit=100&offset=0"), "", true);
+            "/v1/magpie/usage/requests?period=30d&via=through&computer=this&limit=100&offset=0"), "", true);
         std::set<std::string> unique;
         for (const auto& route : routes)
             if (!route.agent.empty() && unique.insert(route.agent).second) agents->push_back(Wide(route.agent));
